@@ -1,0 +1,393 @@
+;;; init.el --- Emacs configuration -*- lexical-binding: t; -*-
+
+;;; Basic settings
+(setq inhibit-startup-screen t)
+(setq use-short-answers t)
+
+;;; Package management
+(require 'package)
+(setq package-archives
+      '(("gnu"    . "https://elpa.gnu.org/packages/")
+        ("nongnu" . "https://elpa.nongnu.org/nongnu/")
+        ("melpa"  . "https://melpa.org/packages/")))
+(package-initialize)
+
+(require 'cl-lib)
+(require 'use-package)
+
+;;; Marginalia
+(use-package marginalia
+  :ensure t
+  :bind (:map minibuffer-local-map
+         ("M-A" . marginalia-cycle))
+  :init
+  (marginalia-mode 1))
+
+;;; Meow (QWERTY layout + custom normal-mode bindings)
+(defconst my/meow--bracket-chars '(?\( ?\) ?\[ ?\] ?\{ ?\} ?< ?>)
+  "All bracket characters: (), [], {}, <>.")
+
+(defconst my/meow--whitespace-chars '(?\s ?\t ?\n ?\r)
+  "Whitespace characters separating WORD tokens.")
+
+(defconst my/meow--bracket-pair-tables
+  (mapcar (lambda (pair)
+            (let ((open (car pair))
+                  (close (cdr pair))
+                  (table (make-syntax-table)))
+              (dotimes (ch 128)
+                (modify-syntax-entry ch "." table))
+              (modify-syntax-entry open (format "(%c" close) table)
+              (modify-syntax-entry close (format ")%c" open) table)
+              (list open close table)))
+          '((?\( . ?\))
+            (?\[ . ?\])
+            (?\{ . ?\})
+            (?<  . ?>)))
+  "Cached single-pair syntax tables for (), [], {}, <>.")
+
+(defun my/meow--enclosing-bracket-pairs (cur-beg cur-end)
+  "Return all balanced (OPEN . CLOSE) bracket pairs enclosing [CUR-BEG, CUR-END].
+CLOSE is the position immediately after the closing bracket."
+  (let (pairs)
+    (dolist (entry my/meow--bracket-pair-tables)
+      (let ((open (nth 0 entry))
+            (close (nth 1 entry))
+            (table (nth 2 entry)))
+        (with-syntax-table table
+          (save-excursion
+            ;; Cursor directly on an opening bracket
+            (when (eq (char-after cur-beg) open)
+              (when-let* ((end (condition-case nil
+                                   (scan-lists cur-beg 1 0)
+                                 (scan-error nil))))
+                (when (>= end cur-end)
+                  (push (cons cur-beg end) pairs))))
+            ;; Cursor directly after a closing bracket (only when empty selection)
+            (when (and (= cur-beg cur-end)
+                       (eq (char-before cur-beg) close))
+              (when-let* ((beg (condition-case nil
+                                   (scan-lists cur-beg -1 0)
+                                 (scan-error nil))))
+                (push (cons beg cur-beg) pairs)))
+            ;; Walk outward through all enclosing pairs
+            (let ((pos cur-beg))
+              (while-let ((open-pos (condition-case nil
+                                        (scan-lists pos -1 1)
+                                      (scan-error nil))))
+                (when-let* ((close-pos (condition-case nil
+                                           (scan-lists open-pos 1 0)
+                                         (scan-error nil))))
+                  (when (>= close-pos cur-end)
+                    (push (cons open-pos close-pos) pairs)))
+                (setq pos open-pos)))))))
+    pairs))
+
+(defun my/meow--span-respects-pairs-p (beg end pairs)
+  "Return non-nil if [BEG, END] does not asymmetrically cross any pair in PAIRS."
+  (cl-every (lambda (pair)
+              (let ((open (car pair))
+                    (close (cdr pair)))
+                (or (and (>= beg (1+ open)) (<= end (1- close)))
+                    (and (<= beg open) (>= end close)))))
+            pairs))
+
+(defun my/meow--bounds-of-delimited (pos skip-chars)
+  "Return (BEG . END) spanning SKIP-CHARS around POS, or nil if empty."
+  (save-excursion
+    (goto-char pos)
+    (let ((beg (progn (skip-chars-backward skip-chars) (point)))
+          (end (progn (goto-char pos) (skip-chars-forward skip-chars) (point))))
+      (when (< beg end)
+        (cons beg end)))))
+
+(defun my/meow-expand-selection ()
+  "Expand selection to the next larger enclosing level:
+word -> WORD -> current line -> inner/outer of {}, [], (), <> (across multiple lines)."
+  (interactive)
+  (let* ((active (region-active-p))
+         (cur-beg (if active (region-beginning) (point)))
+         (cur-end (if active (region-end) (point)))
+         (pairs (my/meow--enclosing-bracket-pairs cur-beg cur-end))
+         (candidates nil)
+         (add-cand (lambda (label beg end)
+                     (when (and beg end
+                                (<= beg cur-beg)
+                                (>= end cur-end)
+                                (or (< beg cur-beg) (> end cur-end)))
+                       (push (list (- end beg) label beg end) candidates)))))
+    ;; 1. word
+    (save-excursion
+      (goto-char cur-beg)
+      (when-let* ((b (bounds-of-thing-at-point 'word)))
+        (funcall add-cand 'word (car b) (cdr b))))
+    ;; 2. bracket-bounded WORD (e.g. foo-bar inside (foo-bar baz))
+    (when-let* ((b (my/meow--bounds-of-delimited cur-beg "^ \t\n\r()[]{}<>")))
+      (funcall add-cand 'WORD (car b) (cdr b)))
+    ;; 3. raw whitespace-delimited WORD (only if it doesn't half-cross brackets)
+    (when-let* ((b (my/meow--bounds-of-delimited cur-beg "^ \t\n\r")))
+      (when (my/meow--span-respects-pairs-p (car b) (cdr b) pairs)
+        (funcall add-cand 'WORD (car b) (cdr b))))
+    ;; 4. current line (when selection stays on one line and doesn't half-cross brackets)
+    (let* ((bol (save-excursion (goto-char cur-beg) (line-beginning-position)))
+           (eol (save-excursion (goto-char cur-beg) (line-end-position))))
+      (when (and (<= cur-end eol)
+                 (my/meow--span-respects-pairs-p bol eol pairs))
+        (funcall add-cand 'line bol eol)))
+    ;; 5. inner and outer of all enclosing {}, [], (), <>
+    (dolist (pair pairs)
+      (let ((open (car pair))
+            (close (cdr pair)))
+        (when (< (1+ open) (1- close))
+          (funcall add-cand 'bracket-inner (1+ open) (1- close)))
+        (funcall add-cand 'bracket-outer open close)))
+    (if (null candidates)
+        (message "No larger selection")
+      ;; Pick the smallest strictly larger enclosing candidate
+      (let* ((sorted (sort (nreverse candidates)
+                           (lambda (a b) (< (car a) (car b)))))
+             (best (car sorted))
+             (label (nth 1 best))
+             (beg (nth 2 best))
+             (end (nth 3 best)))
+        (thread-first
+          (meow--make-selection (cons 'select label) beg end)
+          (meow--select t))
+        (message "Expand: %s" label)))))
+
+(defun my/meow-insert-keep-selection ()
+  "Enter INSERT state while keeping the current selection active."
+  (interactive)
+  (if meow--temp-normal
+      (progn
+        (message "Quit temporary normal mode")
+        (meow--switch-state 'motion))
+    (let* ((was-active (region-active-p))
+           (m (and was-active (mark)))
+           (p (point)))
+      (meow--switch-state 'insert)
+      (when was-active
+        (set-mark m)
+        (goto-char p)
+        (activate-mark)
+        (setq deactivate-mark nil))
+      (setq-local meow--insert-pos (point))
+      (when meow-select-on-insert
+        (setq-local meow--insert-activate-mark t)))))
+
+(defun my/meow-cancel-selection-or-quit ()
+  "Cancel Meow selection and quit, matching `C-g'."
+  (interactive)
+  (when (or (region-active-p) meow--selection)
+    (meow--cancel-selection))
+  (keyboard-quit))
+
+(defvar-keymap my/meow-o-map
+  :doc "Prefix keymap for `o' in Meow normal state."
+  "i" #'my/meow-insert-keep-selection
+  "o" #'my/meow-cancel-selection-or-quit)
+
+(defun my/meow--prev-stop-p (pos)
+  "Return non-nil if POS is a valid backward stop for `h':
+line start, word start, whitespace-delimited WORD start, or left of bracket."
+  (let ((before (char-before pos))
+        (after (char-after pos)))
+    (or (= pos (point-min))
+        (eq before ?\n)
+        (and after
+             (or (memq after my/meow--bracket-chars)
+                 (and (eq (char-syntax after) ?w)
+                      (or (null before) (/= (char-syntax before) ?w)))
+                 (and (not (memq after my/meow--whitespace-chars))
+                      (or (null before) (memq before my/meow--whitespace-chars))))))))
+
+(defun my/meow--next-stop-p (pos)
+  "Return non-nil if POS is a valid forward stop for `l':
+line end, word end, whitespace-delimited WORD end, or right of bracket."
+  (let ((before (char-before pos))
+        (after (char-after pos)))
+    (or (= pos (point-max))
+        (eq after ?\n)
+        (and before
+             (or (memq before my/meow--bracket-chars)
+                 (and (eq (char-syntax before) ?w)
+                      (or (null after) (/= (char-syntax after) ?w)))
+                 (and (not (memq before my/meow--whitespace-chars))
+                      (or (null after) (memq after my/meow--whitespace-chars))))))))
+
+(defun my/meow--find-prev-stop (from)
+  "Find nearest backward stop position strictly before FROM."
+  (let ((p (1- from))
+        (min (point-min)))
+    (while (and (> p min) (not (my/meow--prev-stop-p p)))
+      (setq p (1- p)))
+    (max p min)))
+
+(defun my/meow--find-next-stop (from)
+  "Find nearest forward stop position strictly after FROM."
+  (let ((p (1+ from))
+        (max (point-max)))
+    (while (and (< p max) (not (my/meow--next-stop-p p)))
+      (setq p (1+ p)))
+    (min p max)))
+
+(defun my/meow--goto-prev-line-bol ()
+  "Move to start of current line, or previous line if already at start."
+  (if (bolp)
+      (forward-line -1)
+    (beginning-of-line)))
+
+(defun my/meow--goto-next-line-eol ()
+  "Move to end of current line, or next line if already at end."
+  (if (eolp)
+      (when (= (forward-line 1) 0)
+        (end-of-line))
+    (end-of-line)))
+
+(defun my/meow-prev-stop ()
+  "Move to previous stop (word/WORD start, bracket left, line start).
+If a region is active, expand selection backward to the previous stop."
+  (interactive)
+  (if (region-active-p)
+      (let* ((end (region-end))
+             (new-beg (my/meow--find-prev-stop (region-beginning))))
+        (thread-first
+          (meow--make-selection '(expand . char) end new-beg)
+          (meow--select t)))
+    (goto-char (my/meow--find-prev-stop (point)))))
+
+(defun my/meow-next-stop ()
+  "Move to next stop (word/WORD end, bracket right, line end).
+If a region is active, expand selection forward to the next stop."
+  (interactive)
+  (if (region-active-p)
+      (let* ((beg (region-beginning))
+             (new-end (my/meow--find-next-stop (region-end))))
+        (thread-first
+          (meow--make-selection '(expand . char) beg new-end)
+          (meow--select t)))
+    (goto-char (my/meow--find-next-stop (point)))))
+
+(defun my/meow-prev-line-bol ()
+  "Move to previous line start (including current line unless at start).
+If a region is active, expand selection upward by one line."
+  (interactive)
+  (if (region-active-p)
+      (let* ((end (region-end))
+             (new-beg (save-excursion
+                        (goto-char (region-beginning))
+                        (my/meow--goto-prev-line-bol)
+                        (point))))
+        (thread-first
+          (meow--make-selection '(expand . line) end new-beg)
+          (meow--select t)))
+    (my/meow--goto-prev-line-bol)))
+
+(defun my/meow-next-line-eol ()
+  "Move to next line end (including current line unless at end).
+If a region is active, expand selection downward by one line."
+  (interactive)
+  (if (region-active-p)
+      (let* ((beg (region-beginning))
+             (new-end (save-excursion
+                        (goto-char (region-end))
+                        (my/meow--goto-next-line-eol)
+                        (point))))
+        (thread-first
+          (meow--make-selection '(expand . line) beg new-end)
+          (meow--select t)))
+    (my/meow--goto-next-line-eol)))
+
+(defun meow-setup ()
+  (setq meow-cheatsheet-layout meow-cheatsheet-layout-qwerty)
+  (meow-motion-define-key
+   '("j" . meow-next)
+   '("k" . meow-prev)
+   '("<escape>" . ignore))
+  (meow-leader-define-key
+   ;; Use SPC (0-9) for digit arguments.
+   '("1" . meow-digit-argument)
+   '("2" . meow-digit-argument)
+   '("3" . meow-digit-argument)
+   '("4" . meow-digit-argument)
+   '("5" . meow-digit-argument)
+   '("6" . meow-digit-argument)
+   '("7" . meow-digit-argument)
+   '("8" . meow-digit-argument)
+   '("9" . meow-digit-argument)
+   '("0" . meow-digit-argument)
+   '("/" . meow-keypad-describe-key)
+   '("?" . meow-cheatsheet))
+  (meow-normal-define-key
+   '("0" . meow-expand-0)
+   '("9" . meow-expand-9)
+   '("8" . meow-expand-8)
+   '("7" . meow-expand-7)
+   '("6" . meow-expand-6)
+   '("5" . meow-expand-5)
+   '("4" . meow-expand-4)
+   '("3" . meow-expand-3)
+   '("2" . meow-expand-2)
+   '("1" . meow-expand-1)
+   '("-" . negative-argument)
+   '(";" . meow-reverse)
+   '("," . meow-inner-of-thing)
+   '("." . meow-bounds-of-thing)
+   '("[" . meow-beginning-of-thing)
+   '("]" . meow-end-of-thing)
+   '("a" . meow-append)
+   '("A" . meow-open-below)
+   '("b" . meow-back-word)
+   '("B" . meow-back-symbol)
+   '("c" . meow-change)
+   '("d" . meow-delete)
+   '("D" . meow-backward-delete)
+   '("e" . meow-next-word)
+   '("E" . meow-next-symbol)
+   '("f" . meow-find)
+   '("g" . meow-cancel-selection)
+   '("G" . meow-grab)
+   '("h" . my/meow-prev-stop)
+   '("H" . meow-left-expand)
+   '("i" . my/meow-expand-selection)
+   '("I" . meow-open-above)
+   '("j" . my/meow-next-line-eol)
+   '("J" . meow-next-expand)
+   '("k" . my/meow-prev-line-bol)
+   '("K" . meow-prev-expand)
+   '("l" . my/meow-next-stop)
+   '("L" . meow-right-expand)
+   '("m" . meow-join)
+   '("n" . meow-search)
+   (cons "o" my/meow-o-map)
+   '("O" . meow-to-block)
+   '("p" . next-buffer)
+   '("q" . meow-quit)
+   '("Q" . meow-goto-line)
+   '("r" . meow-replace)
+   '("R" . meow-swap-grab)
+   '("s" . meow-kill)
+   '("t" . meow-till)
+   '("u" . previous-buffer)
+   '("U" . meow-undo-in-selection)
+   '("v" . meow-visit)
+   '("w" . meow-mark-word)
+   '("W" . meow-mark-symbol)
+   '("x" . meow-line)
+   '("X" . meow-goto-line)
+   '("y" . meow-save)
+   '("Y" . meow-sync-grab)
+   '("z" . meow-pop-selection)
+   '("'" . repeat)
+   '("<escape>" . ignore)))
+
+(use-package meow
+  :ensure t
+  :config
+  (meow-setup)
+  (meow-global-mode 1))
+
+;;; Keybindings
+(keymap-global-set "C-S-q" #'restart-emacs)
+
+;;; init.el ends here
